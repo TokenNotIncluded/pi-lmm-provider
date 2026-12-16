@@ -8,41 +8,50 @@ export function retryAfterMs(value: string | null, now = Date.now()): number | u
   return Number.isFinite(ms) && ms >= 0 ? Math.min(ms, 2_147_483_647) : undefined;
 }
 
-/** Shared bounded error decoding; upstream text must never become a user-facing message. */
-export async function httpResponseError(response: Response, signal: AbortSignal): Promise<LmmError> {
+/** Bound actual bytes, including chunked responses with missing or inaccurate lengths. */
+async function readJson(response: Response, signal: AbortSignal, maxBytes: number): Promise<Record<string, unknown>> {
+  requireValue(response.body);
+  const reader = response.body.getReader();
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal.addEventListener('abort', cancel, { once: true });
+  const chunks: Uint8Array[] = [];
+  let bytes = 0;
+  try {
+    while (true) {
+      signal.throwIfAborted();
+      const { value, done } = await reader.read();
+      signal.throwIfAborted();
+      if (done) break;
+      bytes += value.byteLength;
+      requireValue(bytes <= maxBytes, 'LMM response exceeded its size limit.');
+      chunks.push(value);
+    }
+    return object(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+  } finally {
+    signal.removeEventListener('abort', cancel);
+    cancel();
+    reader.releaseLock();
+  }
+}
+
+/** Upstream text must never become a user-facing message. */
+export async function httpResponseError(response: Response, signal: AbortSignal, maxBytes = 64_000): Promise<LmmError> {
   let errorCode = '';
   if (response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() === 'application/json' && response.body) {
-    const reader = response.body.getReader();
-    const cancel = () => { void reader.cancel().catch(() => {}); };
-    signal.addEventListener('abort', cancel, { once: true });
     try {
-      const chunks: Uint8Array[] = [];
-      let bytes = 0;
-      while (true) {
-        signal.throwIfAborted();
-        const { value, done } = await reader.read();
-        signal.throwIfAborted();
-        if (done) break;
-        bytes += value.byteLength;
-        requireValue(bytes <= 64_000, 'LMM error response exceeded its size limit.');
-        chunks.push(value);
-      }
-      const body = object(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      const body = await readJson(response, signal, Math.min(maxBytes, 64_000));
       if (typeof body.error === 'object' && body.error !== null && !Array.isArray(body.error) && typeof (body.error as Record<string, unknown>).code === 'string') {
         errorCode = (body.error as Record<string, unknown>).code as string;
       } else if (typeof body.code === 'string') {
         errorCode = body.code;
       }
     } catch {
-      // Malformed, oversized or timed-out bodies retain safe status-only classification.
-    } finally {
-      signal.removeEventListener('abort', cancel);
-      await reader.cancel().catch(() => {});
-      reader.releaseLock();
+      // Malformed or oversized diagnostics still allow safe status classification.
     }
   } else {
-    await response.body?.cancel().catch(() => {});
+    void response.body?.cancel().catch(() => {});
   }
+  signal.throwIfAborted();
   if (errorCode === 'IP_ACCESS_ROUTE_REJECTED') {
     return new LmmError('ip_policy', 'LMM request was blocked by the current IP access policy. Change network or ask the administrator to allow this IP.');
   }
@@ -112,7 +121,7 @@ export class LmmHttp {
         headers: { accept: "application/json", ...init.headers },
       });
       if (!response.ok) {
-        throw await httpResponseError(response, signal);
+        throw await httpResponseError(response, signal, maxBytes);
       }
       if (response.status === 204 || path === "/api/oauth2/revoke") {
         await response.body?.cancel();
@@ -121,35 +130,11 @@ export class LmmHttp {
       const isJson = response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() === "application/json";
       if (!isJson) await response.body?.cancel().catch(() => {});
       requireValue(isJson);
-      requireValue(response.body);
-      const reader = response.body.getReader();
-      const cancel = () => { void reader.cancel().catch(() => {}); };
-      signal.addEventListener('abort', cancel, { once: true });
-      const chunks: Uint8Array[] = [];
-      let bytes = 0;
-      try {
-        while (true) {
-          signal.throwIfAborted();
-          const { value, done } = await reader.read();
-          signal.throwIfAborted();
-          if (done) break;
-          bytes += value.byteLength;
-          requireValue(
-            bytes <= maxBytes,
-            "LMM response exceeded its size limit.",
-          );
-          chunks.push(value);
-        }
-      } finally {
-        signal.removeEventListener('abort', cancel);
-        await reader.cancel().catch(() => {});
-        reader.releaseLock();
-      }
-      return object(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+      return await readJson(response, signal, maxBytes);
     } catch (error) {
-      if (error instanceof LmmError) throw error;
       if (signal.aborted)
         throw new LmmError("aborted", "LMM request cancelled or timed out.");
+      if (error instanceof LmmError) throw error;
       throw new LmmError(
         "transport_error",
         "LMM network request failed. Check your connection and retry.",

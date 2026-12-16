@@ -131,3 +131,64 @@ test('custom issuers accept HTTPS origins and reject insecure URLs, paths and em
     assert.throws(() => new LmmHttp({ issuer }));
   }
 });
+
+for (const [status, expected] of [[401, 'unauthorized'], [403, 'unauthorized'], [429, 'rate_limited'], [500, 'upstream_unavailable']] as const) {
+  test(`HTTP bounds chunked JSON errors and preserves status ${status}`, async () => {
+    let bytes = 0;
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (bytes >= 96_000) return controller.close();
+        controller.enqueue(new Uint8Array(8_000));
+        bytes += 8_000;
+      },
+      cancel() { cancelled = true; },
+    }, { highWaterMark: 0 });
+    const http = new LmmHttp({ fetch: async () => new Response(stream, {
+      status, headers: { 'content-type': 'application/json', 'content-length': '2' },
+    }) });
+    await assert.rejects(http.form('/fixture', {}), { code: expected });
+    assert.equal(bytes, 72_000);
+    assert.equal(cancelled, true);
+    assert.equal(stream.locked, false);
+  });
+}
+
+test('HTTP honors both the error budget and a tighter caller limit', async () => {
+  const value = JSON.stringify({ code: 'IP_ACCESS_ROUTE_REJECTED' });
+  for (const [length, limit, code] of [[64_000, 64_000, 'ip_policy'], [64_001, 64_000, 'unauthorized'],
+    [128, 127, 'unauthorized'], [128, 128, 'ip_policy']] as const) {
+    const http = new LmmHttp({ fetch: async () => new Response(value.padEnd(length), {
+      status: 403, headers: { 'content-type': 'application/json' },
+    }) });
+    await assert.rejects(http.request('/fixture', {}, limit), { code });
+  }
+});
+
+test('HTTP malformed JSON retains only the safe status classification', async () => {
+  const http = new LmmHttp({ fetch: async () => new Response('private upstream details', {
+    status: 500, headers: { 'content-type': 'application/json' },
+  }) });
+  await assert.rejects(http.request('/fixture'), { code: 'upstream_unavailable', message: /HTTP 500/ });
+});
+
+for (const mode of ['cancel', 'timeout']) {
+  test(`HTTP ${mode} during a stalled error read does not report revoked authorization`, async () => {
+    const abort = new AbortController();
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull() { if (mode === 'cancel') abort.abort(); },
+      cancel() { cancelled = true; },
+    }, { highWaterMark: 0 });
+    const http = new LmmHttp({ timeoutMs: 50, fetch: async () => new Response(stream, {
+      status: 401, headers: { 'content-type': 'application/json' },
+    }) });
+    const timer = setTimeout(() => abort.abort(), 1_000);
+    try {
+      await assert.rejects(http.request('/fixture', { signal: abort.signal }), { code: 'aborted' });
+      assert.equal(abort.signal.aborted, mode === 'cancel');
+      assert.equal(cancelled, true);
+      assert.equal(stream.locked, false);
+    } finally { clearTimeout(timer); }
+  });
+}
