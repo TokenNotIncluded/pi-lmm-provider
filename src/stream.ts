@@ -14,7 +14,7 @@ import { MAX_MODEL_REQUEST_RETRIES, parseRetryAfter, retryDelay, waitForRetry } 
 export { MAX_MODEL_REQUEST_RETRIES } from './retry.ts';
 
 // Legacy catalogs have no transport ceiling. Use Core's default for implicit requests.
-const LEGACY_DEFAULT_OUTPUT_TOKENS = 4096;
+export const LEGACY_DEFAULT_OUTPUT_TOKENS = 4096;
 
 const streams: Record<LmmApi, ProviderStreams> = {
   'openai-completions': openAICompletionsApi(),

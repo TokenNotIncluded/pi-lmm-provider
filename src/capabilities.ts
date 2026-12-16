@@ -54,6 +54,13 @@ export function createCapabilityResolver(catalog: ModelsDevCatalog = peekModelsD
     if (reasoning && effort?.length) {
       thinkingLevelMap = Object.fromEntries(THINKING_LEVELS.map(level => [level, effort.includes(level) ? level : null]));
     }
+    // Attribute individual fields. A catalog with only reasoning metadata cannot
+    // verify an unrelated fallback capacity.
+    const origin = (serverValue: unknown, referenceValue: unknown, hostValue: unknown) =>
+      serverValue != null ? 'LMM catalog' : referenceValue != null ? 'models.dev estimate'
+        : hostValue != null ? 'Pi profile estimate' : 'unverified fallback';
+    const contextSource = origin(server?.context_window ?? server?.max_input_tokens,
+      reference?.limit.context || undefined, host?.contextWindow);
     const prices = entry.pricing.currency === 'USD' && entry.pricing.unit === 'million_tokens' ? entry.pricing : undefined;
     const ref = reference?.cost;
     const unknownCostFields: string[] = [];
@@ -71,6 +78,15 @@ export function createCapabilityResolver(catalog: ModelsDevCatalog = peekModelsD
     };
     return {
       api, contextWindow, maxTokens, reasoning,
+      sources: {
+        context: inputLimit < context
+          ? contextSource + ' limited by ' + origin(server?.max_input_tokens, reference?.limit.input, undefined)
+          : contextSource,
+        output: origin(server?.max_output_tokens, reference?.limit.output || undefined, host?.maxTokens),
+        reasoning: origin(server?.reasoning, reference?.reasoning, host?.reasoning),
+        levels: !reasoning ? 'off only' : effort?.length ? 'models.dev'
+          : host?.thinkingLevelMap ? 'Pi profile' : 'Pi defaults',
+      },
       input: inputs?.includes('image') || (!inputs && host?.input.includes('image')) ? ['text', 'image'] : ['text'],
       compat, referenceCost, unknownCostFields, ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
       provenance: server?.source || reference?.source || (host ? 'installed host metadata' : 'unknown; conservative generic budgets'),

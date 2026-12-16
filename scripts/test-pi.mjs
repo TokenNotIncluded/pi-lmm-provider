@@ -62,7 +62,7 @@ try {
       .filter((command) => command.source === 'extension')
       .map((command) => command.name)
   )
-  const requiredCommands = ['lmm-prices', 'lmm-revoke', 'lmm-diagnostics', 'lmm-cache', 'lmm-currency']
+  const requiredCommands = ['lmm-prices', 'lmm-model', 'lmm-revoke', 'lmm-diagnostics', 'lmm-cache', 'lmm-currency']
   for (const required of requiredCommands) {
     if (!names.has(required)) throw new Error(`missing registered command: ${required}`)
   }

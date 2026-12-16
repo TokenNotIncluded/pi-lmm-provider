@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { getBuiltinModels, getBuiltinProviders } from '@earendil-works/pi-ai/providers/all';
+import { modelInfo } from '../src/model-info.ts';
 import { createCapabilityResolver } from '../src/capabilities.ts';
 import { admitCatalog, type Catalog, type CatalogEntry } from '../src/catalog.ts';
 import { ModelsDevCatalog, parseModelsDev } from '../src/models-dev-cache.ts';
@@ -134,4 +135,39 @@ test('zero public capacities are unknown and cannot poison a complete account ca
   assert.equal(result?.maxTokens, 4096);
   const rows = [entry('future-model-4.1-8b'), entry('another-new-model')];
   assert.equal(admitCatalog({ models: rows } as Catalog, 'https://fixture.invalid', resolve).filter(row => row.model).length, 2);
+});
+
+test('model info clamps a DeepSeek-style unsupported medium default and reports actual session choice', () => {
+  const resolve = createCapabilityResolver(metadata({ reasoning_options: [{ type: 'effort', values: ['high', 'max'] }] }));
+  const [item] = admitCatalog({ models: [entry('future-model-4.1-8b')] } as Catalog, 'https://fixture.invalid', resolve);
+  assert.ok(item?.model);
+  const report = modelInfo(item, item.model, 'medium', 'medium', 39_500);
+  assert.match(report, /Configured Pi default: medium → high/);
+  assert.match(report, /Effective level: high/);
+  assert.match(report, /Supported levels: off, high, max/);
+  assert.match(report, /Context budget: 40000 of 80000/);
+  assert.match(report, /Output ceiling: 20000/);
+  assert.match(report, /Default request cap: 4096/);
+  assert.match(report, /Estimated room for this reply: 500 tokens/);
+  assert.match(modelInfo(item, item.model, 'off', 'medium', 42_000), /Estimated room for this reply: 0 tokens/);
+  assert.match(modelInfo(item, item.model, 'max', 'medium', null), /Effective level: max/);
+});
+
+test('model info rejects stale selection and discloses fallback budgets despite server reasoning metadata', () => {
+  const row = entry('brand-new-model-42');
+  row.metadata = { context_window: null, max_input_tokens: null, max_output_tokens: null, gateway_max_output_tokens: 800,
+    input_modalities: null, output_modalities: null, reasoning: false, tool_call: null, source: 'server' };
+  const [item] = admitCatalog({ models: [row] } as Catalog, 'https://fixture.invalid', createCapabilityResolver(new ModelsDevCatalog()));
+  assert.ok(item?.model);
+  const report = modelInfo(item, item.model, 'medium');
+  assert.match(report, /Effective level: off/);
+  assert.match(report, /Reasoning: disabled · Source: LMM catalog/);
+  assert.match(report, /Context budget: 16384 of 32768 · Source: unverified fallback/);
+  assert.match(report, /Output ceiling: 800 · Source before caps: unverified fallback/);
+  assert.match(report, /Estimated room for this reply: unknown/);
+  for (const selected of [{ ...item.model, contextWindow: 99999 }, { ...item.model, maxTokens: 900 },
+      { ...item.model, thinkingLevelMap: { high: null } }]) {
+    assert.match(modelInfo(item, selected, 'high'), /reselect/);
+  }
+  assert.match(modelInfo(undefined, item.model, 'off'), /reselect/);
 });

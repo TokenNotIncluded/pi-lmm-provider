@@ -346,6 +346,13 @@ export class LmmIntegration {
     return this.current.admissions.find((item) => item.model?.id === modelId || item.entry.id === modelId);
   }
 
+  currentModelInfo(id: string) {
+    if (!this.current || this.current.catalogStale || this.current.expires <= Date.now()) return undefined;
+    const item = this.current.admissions.find(value => value.model?.id === id);
+    if (!item?.model) return undefined;
+    return structuredClone(item);
+  }
+
   modelForLegacyId(id: string) {
     const model = this.current?.admissions.find((item) => item.entry.id === id)?.model;
     return model ? structuredClone(model) : undefined;

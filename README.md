@@ -61,6 +61,7 @@ pi update npm:@tokennotincluded/pi-lmm-provider
 The extension also provides these commands:
 
 - `/lmm-prices` refreshes the account-specific model catalog and displays current pricing.
+- `/lmm-model` shows the selected model’s supported and effective thinking levels, capacity sources, and token budgets offline.
 - `/lmm-diagnostics` displays the latest request model, sent `reasoning_effort`, gateway-reported model names, and whether a leading thinking wrapper was repaired. It makes no network requests.
 - `/lmm-cache` displays the selected model's cache settings and help without making network requests.
 - `/lmm-revoke` revokes the server authorization after interactive confirmation.
@@ -95,6 +96,10 @@ Preferences persist across sessions and `/reload` in `<agent-dir>/lmm-currency.j
 This setting covers **wallet status only**. `/lmm-prices` still reports the server's **USD pricing**; Pi's model costs are unchanged. Switching the display does not change the credit ledger, billing, authorization or spending budgets. Fiat wallet values are display projections, not spendable fiat or locked exchange quotes.
 
 ## Thinking display and model diagnostics
+
+Run /lmm-model before a request. It compares the configured Pi default, when available, with the session level and Pi's effective level. For a DeepSeek-style map supporting only off, high and max, Pi maps medium to high. Explicit server reasoning flags take precedence over models.dev, the installed Pi profile and the disabled fallback. Supported effort values come from models.dev when present, then the Pi profile, then Pi's level defaults. The protocol adapter selects the wire representation. Inspect the last request separately with /lmm-diagnostics. Cache retention and session-affinity flags do not change reasoning strength.
+
+Context and output use the first available positive limits from LMM, models.dev, Pi or conservative fallbacks. The input limit can reduce context. Pi uses half that budget. The output ceiling also respects the selected window and the gateway limit. Without a gateway cap, implicit requests use at most 4096 tokens. Estimated room subtracts Pi's current usage from the selected window and caps the result at the implicit request limit. New messages, tool definitions and reserves can reduce it further. Unknown usage remains unknown. Cached or mismatched selections require a refresh. A fallback budget does not verify a model's actual capacity.
 
 For Chat Completions streams, a leading `<thinking>...</thinking>` wrapper in assistant text is recovered into Pi's thinking field as it arrives, including tags split across SSE frames. Existing reasoning fields are preserved. Tags inside ordinary prose or Markdown code fences remain literal. An unclosed leading wrapper is treated as thinking until the response ends; partial closing tags are retained rather than discarded. Only an exact leading wrapper is recognized, so a literal leading wrapper example should be fenced as code.
 

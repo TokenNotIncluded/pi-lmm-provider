@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { getAgentDir, VERSION } from '@earendil-works/pi-coding-agent';
 import { join } from 'node:path';
+import { modelInfo } from './model-info.ts';
 import { LmmIntegration } from './provider.ts';
 import { CurrencySettings, CURRENCY_USAGE, currencySummary } from './currency.ts';
 import { cacheAdvice } from './cache.ts';
@@ -62,6 +63,19 @@ export default function lmmExtension(pi: ExtensionAPI): void {
     if (ctx.hasUI && different.length) {
       ctx.ui.notify(`LMM requested ${diagnostics.requestedModel}; gateway reported ${different.join(', ')}. Names differ; aliases or snapshots are possible. Run /lmm-diagnostics for details.`, 'warning');
     }
+  });
+
+  pi.registerCommand('lmm-model', {
+    description: 'Show the selected model’s effective thinking level and local token budgets offline.',
+    async handler(_args, ctx) {
+      const model = ctx.model;
+      const settings = (pi as { getSettings?: () => { defaultThinkingLevel?: ReturnType<ExtensionAPI['getThinkingLevel']> } }).getSettings?.();
+      const content = model?.provider === PROVIDER_ID
+        ? modelInfo(integration.currentModelInfo(model.id), model, pi.getThinkingLevel(),
+          settings?.defaultThinkingLevel, ctx.getContextUsage()?.tokens)
+        : 'Select an LMM model with /model first.';
+      pi.sendMessage({ customType: 'lmm-model', display: true, content }, { triggerTurn: false });
+    },
   });
 
   pi.registerCommand('lmm-diagnostics', {

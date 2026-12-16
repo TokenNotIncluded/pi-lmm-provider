@@ -100,12 +100,14 @@ export interface VerifiedCapabilities {
   unknownCostFields?: string[];
   thinkingLevelMap?: Model<LmmApi>['thinkingLevelMap'];
   provenance: string;
+  sources?: Record<'context' | 'output' | 'reasoning' | 'levels', string>;
 }
 export type CapabilityResolver = (entry: Readonly<CatalogEntry>) => VerifiedCapabilities | undefined;
 export interface Admission {
   entry: CatalogEntry;
   model?: Model<LmmApi>;
   maxContextWindow?: number;
+  sources?: VerifiedCapabilities['sources'];
   reason?: string;
 }
 
@@ -137,7 +139,7 @@ export function admitCatalog(catalog: Catalog, issuer: string, resolve: Capabili
       maxTokens: Math.min(capabilities.maxTokens, contextWindow, entry.metadata?.gateway_max_output_tokens ?? Infinity), compat: structuredClone(capabilities.compat), cost: structuredClone(cost),
       ...(capabilities.thinkingLevelMap ? { thinkingLevelMap: structuredClone(capabilities.thinkingLevelMap) } : {}),
     };
-    return { entry, model, maxContextWindow: capabilities.contextWindow };
+    return { entry, model, maxContextWindow: capabilities.contextWindow, sources: capabilities.sources };
   });
 }
 
