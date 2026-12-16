@@ -44,6 +44,8 @@ export async function httpResponseError(response: Response, signal: AbortSignal,
         errorCode = (body.error as Record<string, unknown>).code as string;
       } else if (typeof body.code === 'string') {
         errorCode = body.code;
+      } else if (typeof body.error === 'string') {
+        errorCode = body.error;
       }
     } catch {
       // Malformed or oversized diagnostics still allow safe status classification.
@@ -55,8 +57,13 @@ export async function httpResponseError(response: Response, signal: AbortSignal,
   if (errorCode === 'IP_ACCESS_ROUTE_REJECTED') {
     return new LmmError('ip_policy', 'LMM request was blocked by the current IP access policy. Change network or ask the administrator to allow this IP.');
   }
+  if ([400, 401, 403].includes(response.status) &&
+      ['invalid_grant', 'invalid_scope', 'insufficient_scope'].includes(errorCode)) {
+    const reason = errorCode === 'invalid_grant' ? 'The LMM grant expired or was rejected.' : 'The LMM grant lacks a required permission.';
+    return new LmmError('reauthorize', reason + ' Check the browser account, then use /logout for LMM and /login again.');
+  }
   if (response.status === 401 || response.status === 403) {
-    return new LmmError('unauthorized', 'LMM authorization is unavailable or was revoked. Use /login; no API-key fallback is allowed.');
+    return new LmmError('unauthorized', 'LMM authorization was rejected. Check the active account. Use /logout for LMM and /login again if the grant is stale.');
   }
   if (response.status === 429) {
     return new LmmError('rate_limited', 'LMM rate limit reached. Wait a moment and retry.', retryAfterMs(response.headers.get('retry-after')));

@@ -151,6 +151,10 @@ export class LmmIntegration {
           toAuth: async (value) => {
             const current = credential(value, this.http.issuer);
             if (this.revoked.has(current.lmm_session)) throw new LmmError('revoked', 'This LMM grant was revoked. Use /logout and then /login.');
+            if (current.expires <= Date.now()) {
+              if (this.current?.session === current.lmm_session && this.current.accessHash === fingerprint(current.access)) this.clear();
+              throw new LmmError('expired', 'LMM access expired. Use /logout for LMM and /login again if automatic refresh failed.');
+            }
             await this.refreshSnapshotForAuth(current);
             // No API-key field: especially important for the Anthropic SDK adapter.
             return { headers: { authorization: `Bearer ${current.access}` }, baseUrl: this.http.issuer };
@@ -281,7 +285,11 @@ export class LmmIntegration {
           this.pendingLogin = undefined;
           this.status();
         }
-      } catch {
+      } catch (error) {
+        if (error instanceof LmmError && (error.code === 'unauthorized' || error.code === 'reauthorize')) {
+          if (epoch === this.epoch && this.current?.session === value.lmm_session) this.clear();
+          throw error;
+        }
         if (fallback && epoch === this.epoch && !this.shutdown.signal.aborted) {
           this.current = fallback;
           this.status();

@@ -79,8 +79,18 @@ export class LmmOAuth {
       }, signal);
       return this.parseToken(response, startedAt);
     } catch (error) {
-      if (signal.aborted || (error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError'))) {
-        throw new LmmError('aborted', 'LMM login cancelled or timed out. Start /login again.');
+      if (interaction.signal.aborted) {
+        throw new LmmError('aborted', 'LMM login cancelled. Start /login when ready.');
+      }
+      if (signal.aborted || (error instanceof Error && error.name === 'TimeoutError')) {
+        const step = callback ? 'waiting for browser approval' : 'contacting the server';
+        throw new LmmError('login_timeout', 'LMM login timed out ' + step + '. Start /login again and use the new browser link with the intended account.');
+      }
+      if (error instanceof LmmError && error.code === 'oauth_denied') {
+        throw new LmmError('oauth_denied', 'LMM authorization was denied. Check the browser account and retry /login if intended.');
+      }
+      if ((error instanceof LmmError && error.code === 'aborted') || (error instanceof Error && error.name === 'AbortError')) {
+        throw new LmmError('aborted', 'The LMM login request was interrupted. Check the connection and start /login again.');
       }
       throw error;
     } finally {
@@ -95,14 +105,20 @@ export class LmmOAuth {
     requireValue(!/\s/.test(refresh) && refresh !== access, 'LMM OAuth token response contained an invalid refresh token.');
     const lifetime = nonnegative(response.expires_in);
     requireValue(Number.isSafeInteger(lifetime) && lifetime > 0 && lifetime <= 86400, 'LMM OAuth token response contained an invalid expiration.');
-    const scope = parseScope(response.scope === undefined ? previous?.scope : response.scope);
+    const rawScope = response.scope === undefined ? previous?.scope : response.scope;
+    if (!previous && (rawScope === undefined || rawScope === '')) {
+      throw new LmmError('reauthorize', 'LMM returned no application scopes. Check the browser account and retry /login.');
+    }
+    const scope = parseScope(rawScope);
     const scopes = new Set(scope.split(' '));
     if (previous) {
       const oldScopes = new Set(previous.scope.split(' '));
       requireValue([...scopes].every((entry) => oldScopes.has(entry)), 'LMM refresh tried to widen granted scope. Sign in again.');
       requireValue(refresh !== previous.refresh, 'LMM refresh did not rotate the refresh token. Sign in again.');
     } else {
-      requireValue(APPLICATION_SCOPES.every((entry) => scopes.has(entry)), 'LMM did not grant the required application scopes.');
+      if (!APPLICATION_SCOPES.every((entry) => scopes.has(entry))) {
+        throw new LmmError('reauthorize', 'LMM did not grant the required application scopes. Use /logout for LMM and /login again.');
+      }
     }
     return {
       type: 'oauth', access, refresh, expires: startedAt + lifetime * 1000,
