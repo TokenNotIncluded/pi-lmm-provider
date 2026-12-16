@@ -206,7 +206,7 @@ for (const [protocol, failure] of [
           assert.doesNotMatch(error.errorMessage!, /DO_NOT_PRINT/);
           if (failure === "upstream_truncated") assert.match(error.errorMessage!, /upstream closed the response before completion/i);
           else if (failure === "settlement_pending") assert.match(error.errorMessage!, /charge is being reconciled/i);
-          else assert.match(error.errorMessage!, /LMM model request failed/);
+          else assert.match(error.errorMessage!, /LMM model request failed at the gateway.*incomplete/);
           await balanceRefreshed;
           return;
         }

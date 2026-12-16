@@ -6,7 +6,7 @@ import {
 import { anthropicMessagesApi, openAICompletionsApi, openAIResponsesApi } from '@earendil-works/pi-ai/compat';
 import type { Admission } from './catalog.ts';
 import { mergeCacheCompat } from './cache.ts';
-import { inspectResponse, type DiagnosticMessage, type RelayDiagnostics } from './response.ts';
+import { inspectResponse, type StreamInspection, type DiagnosticMessage, type RelayDiagnostics } from './response.ts';
 import type { LmmHttp } from './http.ts';
 import { PROVIDER_ID, LmmError, accessToken, object, requireValue, type LmmApi } from './protocol.ts';
 import { MAX_MODEL_REQUEST_RETRIES, parseRetryAfter, retryDelay, waitForRetry } from './retry.ts';
@@ -128,6 +128,25 @@ export function createRelay(http: LmmHttp, hooks: RelayHooks, adapters: Readonly
       let partial: AssistantMessage | undefined;
       let diagnostics: RelayDiagnostics | undefined;
       let streamFailure: LmmError | undefined;
+      let inspection: StreamInspection | undefined;
+      const framingFailure = () => {
+        if (streamFailure) return streamFailure;
+        if (!inspection) return;
+        const hasContent = !!partial?.content.length;
+        if (inspection.rejected) return new LmmError('upstream_error', hasContent
+          ? 'LMM model request failed at the gateway. Partial output is incomplete. Check the request log before retrying.'
+          : 'LMM model request failed at the gateway. Check the request log before retrying.');
+        if (inspection.invalid) return new LmmError('invalid_sse', hasContent
+          ? 'LMM received invalid SSE or JSON. Partial output is incomplete. Check the relay and retry manually.'
+          : 'LMM expected a valid SSE stream with JSON events. Check the relay endpoint and retry manually.');
+        // For oversized passthrough frames the native adapter owns terminal validation.
+        if (inspection.terminal || inspection.oversized) return;
+        if (hasContent) return new LmmError('stream_partial',
+          'LMM disconnected after partial output. The response is incomplete and was not replayed. Check it before retrying.');
+        return inspection.received
+          ? new LmmError('stream_truncated', 'LMM stream ended before completion. Check the connection and retry manually.')
+          : new LmmError('stream_empty', 'LMM disconnected before the first event. Check the connection and retry manually.');
+      };
       let responseStatus: number | undefined;
       let responseRetryAfter: number | undefined;
       try {
@@ -183,12 +202,13 @@ export function createRelay(http: LmmHttp, hooks: RelayHooks, adapters: Readonly
           responseStatus = response.ok ? undefined : response.status;
           responseRetryAfter = parseRetryAfter(response.headers.get('retry-after'));
           if (!response.ok || !diagnostics) return response;
+          inspection = {};
           return inspectResponse(response, diagnostics, (code) => {
             const message = code === 'upstream_truncated'
               ? 'LMM upstream closed the response before completion. Any output already received has been preserved.'
               : 'The LMM charge is being reconciled. Check the request log for the final amount.';
             streamFailure ??= new LmmError(code, message);
-          });
+          }, inspection);
         };
         const originalOnPayload = options.onPayload;
         const wireOptions: ProviderStreamOptions = {
@@ -231,6 +251,7 @@ export function createRelay(http: LmmHttp, hooks: RelayHooks, adapters: Readonly
         while (true) {
           options.signal?.throwIfAborted();
           streamFailure = undefined;
+          inspection = undefined;
           responseStatus = undefined;
           responseRetryAfter = undefined;
           partial = undefined;
@@ -249,10 +270,18 @@ export function createRelay(http: LmmHttp, hooks: RelayHooks, adapters: Readonly
               // Even `start` (and terminal-only output) permanently forbids a replay.
               streamStarted = true;
               if ('partial' in event) partial = event.partial;
+              // A done event resolves the consumer's result immediately. Check first.
+              if (event.type === 'done') {
+                partial = event.message;
+                const failure = framingFailure();
+                if (failure) throw failure;
+              }
               output.push(rebindEvent(event, selected, diagnostics));
             }
             const result = await source.result();
             if (result.stopReason === 'error' || result.stopReason === 'aborted') throw result;
+            const incomplete = framingFailure();
+            if (incomplete) throw incomplete;
             output.end(rebind(result, selected, diagnostics));
             break;
           } catch (error) {
@@ -260,7 +289,8 @@ export function createRelay(http: LmmHttp, hooks: RelayHooks, adapters: Readonly
               providerAborted = true;
               throw error;
             }
-            if (streamFailure) throw streamFailure;
+            const incomplete = framingFailure();
+            if (incomplete) throw incomplete;
             const failure = responseStatus === undefined || error instanceof LmmError
               ? error : { status: responseStatus, errorMessage: errorText(error) };
             const delay = !streamStarted && isTransportFailure(failure) ? retryDelay(attempt, responseRetryAfter) : undefined;
@@ -274,7 +304,13 @@ export function createRelay(http: LmmHttp, hooks: RelayHooks, adapters: Readonly
       } catch (error) {
         const aborted = options.signal?.aborted === true || providerAborted || isAborted(error);
         const message: DiagnosticMessage = errorMessage(selected, aborted, error, attempt, streamStarted);
-        if (diagnostics) message.lmmDiagnostics = structuredClone(diagnostics);
+        if (diagnostics) {
+          const status = errorStatus(error);
+          const failureCode = aborted ? 'cancelled' : error instanceof LmmError ? error.code
+            : status ? 'http_' + status : isTransportFailure(error)
+              ? (partial?.content.length ? 'stream_partial' : 'stream_empty') : 'request_failed';
+          message.lmmDiagnostics = { ...structuredClone(diagnostics), failureCode };
+        }
         if (partial) {
           message.content = partial.content;
           message.usage = partial.usage;

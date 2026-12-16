@@ -98,6 +98,8 @@ This setting covers **wallet status only**. `/lmm-prices` still reports the serv
 
 For Chat Completions streams, a leading `<thinking>...</thinking>` wrapper in assistant text is recovered into Pi's thinking field as it arrives, including tags split across SSE frames. Existing reasoning fields are preserved. Tags inside ordinary prose or Markdown code fences remain literal. An unclosed leading wrapper is treated as thinking until the response ends; partial closing tags are retained rather than discarded. Only an exact leading wrapper is recognized, so a literal leading wrapper example should be fenced as code.
 
+A successful streaming HTTP response must carry SSE. The relay checks JSON events and each protocol's completion marker before reporting success. A disconnect before the first event, incomplete output, an invalid stream, and a gateway rejection have distinct diagnostics. Check the partial answer and request log before retrying. The relay never automatically replays a billable request.
+
 If an SSE event exceeds the one-million-character inspection limit, any previously held text is flushed and that event plus the rest of the stream passes through without further thinking recovery or model-name inspection. Earlier recovered thinking remains intact. This keeps buffering bounded and avoids guessing the wrapper state after an uninspected event.
 
 JSON and event-stream media types are matched case-insensitively, including headers with charset parameters. This preserves structured IP-policy errors, model diagnostics and thinking recovery for valid mixed-case headers. Unsupported successful JSON-endpoint responses are rejected and their bodies cancelled.

@@ -7,6 +7,7 @@ export interface RelayDiagnostics {
   reasoningEffort?: string;
   reportedModels: string[];
   recoveredThinking: boolean;
+  failureCode?: string;
 }
 export type DiagnosticMessage = AssistantMessage & { lmmDiagnostics?: RelayDiagnostics };
 
@@ -78,12 +79,28 @@ function reportedModel(value: unknown): value is string {
     && !/(?:\bBearer\s+|\bAuthorization\b|lmm_at_|lmm_rt_|(?:^|[\s:/])sk[-_])/i.test(value);
 }
 
+/** Per-attempt framing facts, independent of whether an SDK emits a start event. */
+export interface StreamInspection {
+  received?: boolean;
+  terminal?: boolean;
+  invalid?: boolean;
+  oversized?: boolean;
+  rejected?: boolean;
+}
+
 /** Pass SSE through while repairing leading thinking wrappers before Pi parses it. */
 export function inspectResponse(
   response: Response, diagnostics: RelayDiagnostics,
   onFailureCode?: (code: 'upstream_truncated' | 'settlement_pending') => void,
+  inspection?: StreamInspection,
 ): Response {
-  if (!response.body || response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() !== 'text/event-stream') return response;
+  if (!response.body || response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() !== 'text/event-stream') {
+    if (!inspection) return response;
+    inspection.invalid = true;
+    // Never give a successful HTML/JSON error page to a streaming SDK.
+    void response.body?.cancel().catch(() => {});
+    return new Response('', { headers: { 'content-type': 'text/event-stream' } });
+  }
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
   let pending = '';
@@ -113,14 +130,38 @@ export function inspectResponse(
   const frame = (raw: string, controller: TransformStreamDefaultController<Uint8Array>) => {
     const lines = raw.split(/\r?\n/);
     const data = lines.filter((line) => line.startsWith('data:')).map((line) => line.slice(5).replace(/^ /, '')).join('\n');
+    if (inspection?.invalid) return;
     if (data === '[DONE]') {
+      if (inspection && diagnostics.api === 'openai-completions' && !inspection.received) inspection.invalid = true;
       finish(controller);
       emit(controller, raw + '\n\n');
       return;
     }
     let body: Record<string, unknown> | undefined;
-    try { body = record(JSON.parse(data)); } catch { /* Preserve malformed/provider-specific frames for Pi to handle. */ }
-    if (!body) { emit(controller, raw + '\n\n'); return; }
+    try { body = record(JSON.parse(data)); } catch { /* Handle malformed frames below without logging their payload. */ }
+    if (!body) {
+      // Empty keep-alives and SSE control fields carry no JSON payload.
+      if (inspection && (data.trim() || lines.some(line => line && !/^(?:[:]|(?:event|id|retry|data)(?::|$))/.test(line)))) {
+        inspection.invalid = true;
+        return;
+      }
+      emit(controller, raw + '\n\n');
+      return;
+    }
+    if (inspection) {
+      inspection.received = true;
+      inspection.rejected ||= body.type === 'error' || body.type === 'response.failed' || !!record(body.error);
+      if (diagnostics.api === 'openai-completions' && Array.isArray(body.choices)) {
+        inspection.terminal ||= body.choices.some(value => {
+          const reason = record(value)?.finish_reason;
+          return typeof reason === 'string' && reason.length > 0;
+        });
+      } else if (diagnostics.api === 'openai-responses') {
+        inspection.terminal ||= body.type === 'response.completed' || body.type === 'response.incomplete';
+      } else if (diagnostics.api === 'anthropic-messages') {
+        inspection.terminal ||= body.type === 'message_stop';
+      }
+    }
     const failureCode = diagnostics.api === 'openai-responses' && body.type === 'error'
       ? body.code : diagnostics.api === 'openai-completions' ? record(body.error)?.code : undefined;
     if (failureCode === 'upstream_truncated' || failureCode === 'settlement_pending') onFailureCode?.(failureCode);
@@ -156,6 +197,7 @@ export function inspectResponse(
     choices.clear();
     emit(controller, pending);
     pending = '';
+    if (inspection) inspection.oversized = true;
     passthrough = true;
   };
   const drain = (controller: TransformStreamDefaultController<Uint8Array>, final = false) => {
@@ -200,6 +242,7 @@ export function diagnosticsReport(value: RelayDiagnostics): string {
   return [
     `Requested model: ${value.requestedModel}`,
     `Protocol: ${value.api}`,
+    ...(value.failureCode ? [`Failure category: ${value.failureCode}`] : []),
     `Sent reasoning_effort: ${value.reasoningEffort ?? 'not sent (another protocol may use a different thinking parameter)'}`,
     `Gateway-reported model: ${value.reportedModels.join(', ') || 'not reported'}`,
     `Leading thinking wrapper recovered: ${value.recoveredThinking ? 'yes' : 'no'}`,

@@ -236,3 +236,49 @@ test('cancellation is propagated to an in-flight fetch', { timeout: 2000 }, asyn
   assert.equal(observedSignal?.aborted, true);
   assert.equal(h.attempts, 1);
 });
+
+for (const [name, body, category, partial] of [
+  ['HTML with HTTP 200', null, 'invalid_sse', false],
+  ['comment-only SSE', ': heartbeat\n\n', 'stream_empty', false],
+  ['bad JSON', 'data: {private\n\ndata: [DONE]\n\n', 'invalid_sse', false],
+  ['DONE without a finish reason', 'data: [DONE]\n\n', 'stream_partial', true],
+  ['bad JSON before a valid stop', 'data: not-json\n\ndata: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n', 'invalid_sse', true],
+  ['partial JSON after text', 'data: {"missing":', 'invalid_sse', true],
+  ['EOF after text', '', 'stream_partial', true],
+  ['provider-specific terminal on Chat', 'data: {"type":"message_stop"}\n\n', 'stream_partial', true],
+] as const) {
+  test('real adapter reports ' + name + ' without replay or a successful terminal event', async () => {
+    let attempts = 0;
+    const http = new LmmHttp({ fetch: async () => {
+      attempts++;
+      if (body === null) return new Response('<html>private</html>', { headers: { 'content-type': 'text/html' } });
+      const prefix = partial ? 'data: {"choices":[{"index":0,"delta":{"content":"kept"},"finish_reason":null}]}\n\n' : '';
+      return new Response(prefix + body, { headers: { 'content-type': 'text/event-stream' } });
+    } });
+    const relay = createRelay(http, { lookup: () => admission, onFinish: async () => {} });
+    const stream = relay.streamSimple(model, normalizeContext({ messages: [{ role: 'user', content: 'hi', timestamp: 1 }] }),
+      { headers: { authorization: 'Bearer lmm_at_retry_fixture' } });
+    const events = [];
+    for await (const event of stream) events.push(event);
+    const result = await stream.result() as import('../src/response.ts').DiagnosticMessage;
+    assert.equal(attempts, 1);
+    assert.equal(result.stopReason, 'error');
+    assert.equal(result.lmmDiagnostics?.failureCode, category);
+    assert.equal(events.filter(event => event.type === 'error').length, 1);
+    assert.ok(!events.some(event => event.type === 'done'));
+    assert.doesNotMatch(JSON.stringify(events), /private|lmm_at_retry_fixture/);
+    if (partial) {
+      assert.match(result.errorMessage!, /incomplete/i);
+      assert.equal(result.content.find(item => item.type === 'text')?.text, 'kept');
+    }
+  });
+}
+
+test('an optimistic SDK done cannot commit a non-SSE success', async () => {
+  const h = harness(fromHttp, async () => Response.json({ error: 'private' }));
+  const { events, result } = await collect(h);
+  assert.equal(result.stopReason, 'error');
+  assert.match(result.errorMessage!, /SSE/);
+  assert.deepEqual(events.map(event => event.type), ['error']);
+  assert.equal(h.attempts, 1);
+});
